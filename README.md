@@ -117,6 +117,7 @@ if missing. `database_setup.sql` is only for manual PostgreSQL setup.
 - `/setting time <seconds|10m30s|2h|30d>` - Set vote duration (30 seconds to 30 days, up to `2592000` seconds).
 - `/setting voter <count>` - Set minimum voters (`1-500`).
 - `/setting mini_voters <count>` - Alias for `voter`.
+- `/setting captcha_time <seconds|3m>` - Set the verification timeout (30 to 300 seconds).
 
 ## Docker
 
@@ -221,6 +222,21 @@ Examples:
 - Keep `.env` and `conf_dir/.secrets.toml` out of Git.
 - For production, give the bot only required admin permissions.
 - If poll sending fails in your Telegram environment, the bot can fallback to advanced button voting mode.
+
+## Optional join-request verification
+
+In the group’s `/setting` panel, turn on **Human verification**, then pick
+**Arithmetic**, **Emoji matching**, or **Image code** under **Verification
+method**. Verification is off by default. When enabled, the default method is
+arithmetic and the default timeout is 180 seconds.
+
+Applicants receive a private challenge before the bot posts the group vote.
+They have three answer attempts and can request up to three replacement
+questions. Each wrong answer with attempts remaining generates a new question.
+The voting period starts after verification. The bot declines expired or failed
+challenges and requests whose verification message cannot be delivered. If a log
+channel is configured, it records the outcome. Administrators with approval
+permissions can use `/recover` to act on an active verification.
 
 ## Restart recovery
 

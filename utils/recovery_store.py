@@ -170,10 +170,14 @@ class RecoveryStore:
         async with self.transaction() as c:
             return await self._get(c, uuid)
 
-    async def tasks(self, group_id=None, attention_only=False):
+    async def tasks(self, group_id=None, attention_only=False, include_verifying=False):
         async with self.transaction() as c:
             sql = "SELECT * FROM recovery_task WHERE phase " + (
-                "= 'needs_attention'" if attention_only else "!= 'done'"
+                "IN ('needs_attention', 'verifying')"
+                if attention_only and include_verifying
+                else "= 'needs_attention'"
+                if attention_only
+                else "!= 'done'"
             )
             args = []
             if group_id is not None:
@@ -187,6 +191,7 @@ class RecoveryStore:
                     if task.get("version") != 1:
                         raise ValueError("Unsupported recovery snapshot version")
                     if task["phase"] not in {
+                        "verifying",
                         "preparing",
                         "voting",
                         "resolving",
@@ -316,11 +321,33 @@ class RecoveryStore:
                 uuid,
             )
 
+    async def pending_before(self, c, deadline):
+        return await c.row(
+            "SELECT update_id FROM recovery_inbox WHERE state = 'pending' AND received_at < ? LIMIT 1",
+            deadline,
+        )
+
+    async def expire_captcha(self, uuid, now):
+        async with self.transaction() as c:
+            task = await self._get(c, uuid)
+            if not task or task["phase"] != "verifying":
+                return
+            deadline = task["captcha"]["deadline"]
+            if now < deadline or await self.pending_before(c, deadline):
+                return
+            task.update(
+                phase="resolving",
+                decision=dict(action="reject", reason="captcha_expired"),
+            )
+            await self._save(c, task, now)
+
     async def decide(self, uuid, decision, now, manual=False):
         async with self.transaction() as c:
             task = await self._get(c, uuid)
             allowed = (
-                {"voting", "needs_attention", "preparing"} if manual else {"voting"}
+                {"verifying", "voting", "needs_attention", "preparing"}
+                if manual
+                else {"voting"}
             )
             if not task or task["phase"] not in allowed or task.get("applied"):
                 return False
@@ -332,11 +359,7 @@ class RecoveryStore:
             if not manual:
                 if now < task["deadline"]:
                     return False
-                pending = await c.row(
-                    "SELECT update_id FROM recovery_inbox WHERE state = 'pending' AND received_at < ? LIMIT 1",
-                    task["deadline"],
-                )
-                if pending:
+                if await self.pending_before(c, task["deadline"]):
                     return False
                 if task["mode"] == "advanced":
                     rows = await c.rows(
@@ -483,6 +506,10 @@ class RecoveryStore:
                 operation["state"] == "success"
                 and isinstance(result, dict)
                 and "message_id" in result
+                and not (
+                    name.startswith("captcha_")
+                    and operation["method"].startswith("edit_message")
+                )
             ):
                 task = await self._get(c, uuid)
                 if task:

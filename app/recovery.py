@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 from loguru import logger
 from telebot import types, util, asyncio_helper
 
+from app.captcha import ATTEMPTS, REFRESHES, new_round
 from app.join_request_vote import JoinRequestVote, member_present
 from app.recovery_operations import (
     Deferred,
@@ -92,6 +93,17 @@ class RecoveryManager:
             request_date=request.date,
             source_update=self.update_id,
         )
+        if settings.get("captcha_enabled"):
+            timeout = settings["captcha_timeout"]
+            task["phase"] = "verifying"
+            task["captcha"] = new_round(
+                dict(
+                    mode=settings["captcha_mode"],
+                    deadline=min(self.received_at + timeout, request.date + 300),
+                    attempts_left=ATTEMPTS,
+                    refresh_left=REFRESHES,
+                )
+            )
         if self.config.get("logchannel.enable", False):
             task["log"] = dict(
                 chat_id=int(self.config.get("logchannel.channel_id")),
@@ -159,7 +171,9 @@ class RecoveryManager:
         if not await self.is_admin(message.chat.id, message.from_user.id):
             await self.bot.reply_to(message, t(lang, "insufficient_permissions"))
             return
-        tasks = await self.store.tasks(message.chat.id, attention_only=True)
+        tasks = await self.store.tasks(
+            message.chat.id, attention_only=True, include_verifying=True
+        )
         if not tasks:
             await self.bot.reply_to(message, t(lang, "recover_empty"))
             return
@@ -172,23 +186,33 @@ class RecoveryManager:
                 "recover_task",
                 uuid=task["uuid"],
                 user_id=task["user_id"],
-                reason=instance.recovery_reason(),
+                reason=instance.text("captcha_pending")
+                if task["phase"] == "verifying"
+                else instance.recovery_reason(),
+            )
+            ref_name = (
+                "captcha_recovery"
+                if task.get("captcha") and not task["refs"].get("intro")
+                else "intro"
+            )
+            markup = instance.action_keyboard(
+                recovery=task["phase"] == "needs_attention"
             )
             result = await instance.edit(
                 f"recovery_refresh_{self.update_id}",
-                "intro",
+                ref_name,
                 text,
-                reply_markup=instance.action_keyboard(recovery=True),
+                reply_markup=markup,
             )
             if result is None:
                 ref = await instance.send(
                     f"recovery_card_{self.update_id}",
                     message.chat.id,
                     text,
-                    reply_markup=instance.action_keyboard(recovery=True),
+                    reply_markup=markup,
                 )
                 if ref:
-                    task["refs"]["intro"] = ref
+                    task["refs"][ref_name] = ref
                     await self.store.save(task, self.clock())
 
     async def process_inbox(self):

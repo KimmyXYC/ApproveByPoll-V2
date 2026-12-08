@@ -4,7 +4,13 @@ from telebot import types
 
 from utils.i18n import LANGUAGE_LABELS, normalize_language_code, t
 from utils.database import BotDatabase
-from utils.database_defaults import MIN_VOTE_TIME, MAX_VOTE_TIME
+from utils.database_defaults import (
+    CAPTCHA_MODES,
+    MAX_CAPTCHA_TIMEOUT,
+    MAX_VOTE_TIME,
+    MIN_CAPTCHA_TIMEOUT,
+    MIN_VOTE_TIME,
+)
 from utils.duration import format_duration as _format_vote_time
 
 TOGGLE_ITEMS = [
@@ -13,6 +19,7 @@ TOGGLE_ITEMS = [
     "pin_msg",
     "clean_pinned_message",
     "advanced_vote",
+    "captcha_enabled",
 ]
 VOTE_TIME_OPTIONS = [
     60,
@@ -32,6 +39,7 @@ VOTE_TIME_OPTIONS = [
     14 * 86400,
     MAX_VOTE_TIME,
 ]
+CAPTCHA_TIME_OPTIONS = (60, 120, 180, 240, 300)
 MINI_VOTERS_OPTIONS = [1, 2, 3, 5, 10, 20, 50, 100, 200]
 
 
@@ -150,6 +158,22 @@ async def _handle_setting_command_with_args(
         )
         return True
 
+    if item == "captcha_time":
+        timeout = _parse_time_seconds(raw_value)
+        if timeout is None or not MIN_CAPTCHA_TIMEOUT <= timeout <= MAX_CAPTCHA_TIMEOUT:
+            await bot.reply_to(message, t(language, "setting_captcha_time_range"))
+            return True
+        await BotDatabase.update_group_setting(group_id, "captcha_timeout", timeout)
+        await bot.reply_to(
+            message,
+            t(
+                language,
+                "setting_captcha_time_updated",
+                value=_format_vote_time(language, timeout),
+            ),
+        )
+        return True
+
     if item in {"voter", "mini_voters"}:
         parsed_value = _parse_int(raw_value)
         if parsed_value is None:
@@ -186,6 +210,16 @@ def _build_settings_text(group_settings: dict) -> str:
         f"{t(language, 'setting_mini_voters')}: {int(group_settings.get('mini_voters', 3))}",
         f"{t(language, 'setting_language')}: {LANGUAGE_LABELS.get(language, 'English')}",
     ]
+    enabled = "ON" if group_settings.get("captcha_enabled") else "OFF"
+    mode = t(language, f"captcha_mode_{group_settings.get('captcha_mode', 'math')}")
+    timeout = _format_vote_time(language, group_settings.get("captcha_timeout", 180))
+    lines.extend(
+        [
+            f"{t(language, 'setting_captcha_enabled')}: {enabled}",
+            f"{t(language, 'setting_captcha_mode')}: {mode}",
+            f"{t(language, 'setting_captcha_timeout')}: {timeout}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -225,6 +259,14 @@ def build_main_keyboard(group_settings: dict) -> types.InlineKeyboardMarkup:
             types.InlineKeyboardButton(
                 f"👥 {t(language, 'setting_mini_voters')}",
                 callback_data=f"setting {group_id} mini_voters menu",
+            ),
+            types.InlineKeyboardButton(
+                f"🧩 {t(language, 'setting_captcha_mode')}",
+                callback_data=f"setting {group_id} captcha_mode menu",
+            ),
+            types.InlineKeyboardButton(
+                f"⏳ {t(language, 'setting_captcha_timeout')}",
+                callback_data=f"setting {group_id} captcha_timeout menu",
             ),
             types.InlineKeyboardButton(
                 f"🌐 {t(language, 'setting_language')}",
@@ -325,6 +367,63 @@ def build_mini_voters_keyboard(group_settings: dict) -> types.InlineKeyboardMark
         )
     )
     return keyboard
+
+
+async def update_captcha_menu(bot, call, group_settings, item, status):
+    group_id = group_settings["group_id"]
+    language = normalize_language_code(group_settings.get("language"))
+    if item == "captcha_mode":
+        options = {mode: t(language, f"captcha_mode_{mode}") for mode in CAPTCHA_MODES}
+        value = status
+    else:
+        options = {
+            time: _format_vote_time(language, time) for time in CAPTCHA_TIME_OPTIONS
+        }
+        value = _parse_int(status)
+    current = group_settings[item]
+    if status != "menu":
+        if value not in options:
+            return await bot.answer_callback_query(
+                callback_query_id=call.id, text="Invalid value"
+            )
+        await BotDatabase.update_group_setting(group_id, item, value)
+        current = value
+    keyboard = types.InlineKeyboardMarkup(
+        row_width=3 if item == "captcha_timeout" else 1
+    )
+    keyboard.add(
+        *(
+            types.InlineKeyboardButton(
+                f"✅ {label}" if option == current else label,
+                callback_data=f"setting {group_id} {item} {option}",
+            )
+            for option, label in options.items()
+        )
+    )
+    keyboard.row(
+        types.InlineKeyboardButton(
+            f"↩️ {t(language, 'setting_back')}",
+            callback_data=f"setting {group_id} back main",
+        )
+    )
+    label = (
+        t(language, f"captcha_mode_{current}")
+        if item == "captcha_mode"
+        else _format_vote_time(language, current)
+    )
+    if status == "menu" or value != group_settings[item]:
+        await bot.edit_message_text(
+            text=t(language, f"setting_{item}")
+            + "\n"
+            + t(language, "setting_current_value", value=label),
+            chat_id=group_id,
+            message_id=call.message.message_id,
+            reply_markup=keyboard,
+        )
+    await bot.answer_callback_query(
+        callback_query_id=call.id,
+        text=t(language, "setting_saved") if status != "menu" else None,
+    )
 
 
 async def open_settings(bot, message: types.Message):
@@ -492,6 +591,10 @@ async def handle_settings_callback(bot, call: types.CallbackQuery):
             reply_markup=build_mini_voters_keyboard(group_settings),
         )
         await bot.answer_callback_query(callback_query_id=call.id)
+        return
+
+    if item in {"captcha_mode", "captcha_timeout"}:
+        await update_captcha_menu(bot, call, group_settings, item, status)
         return
 
     if item in TOGGLE_ITEMS:

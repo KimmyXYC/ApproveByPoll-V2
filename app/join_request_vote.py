@@ -1,9 +1,11 @@
 """A recoverable join-request state machine; no authoritative in-memory votes."""
 
 import html
+import math
 
 from telebot import types
 
+from app.captcha import new_round
 from app.recovery_operations import PollUnavailable, Rejected, member_present
 from utils.i18n import t
 from utils.duration import format_duration
@@ -105,6 +107,155 @@ class JoinRequestVote:
             return self.text("recover_reason_approval")
         return self.text("recover_reason_api")
 
+    def captcha_prompt(self):
+        task = self.task
+        captcha = task["captcha"]
+        prefix = f"jrc {task['uuid']} {captcha['round']}"
+        buttons = [
+            (option, f"{prefix} {index}")
+            for index, option in enumerate(captcha["options"])
+        ]
+        markup = types.InlineKeyboardMarkup.de_json(keyboard(buttons))
+        if captcha["refresh_left"]:
+            markup.row(
+                types.InlineKeyboardButton(
+                    self.text("captcha_refresh"), callback_data=f"{prefix} refresh"
+                )
+            )
+        return dict(
+            text=self.text(
+                "captcha_prompt",
+                group=task.get("chat_title") or str(task["group_id"]),
+                question=self.text(
+                    f"captcha_question_{captcha['mode']}", prompt=captcha["prompt"]
+                ),
+                duration=format_duration(
+                    self.language,
+                    max(1, math.ceil(captcha["deadline"] - self.manager.clock())),
+                ),
+                attempts=captcha["attempts_left"],
+            ),
+            reply_markup=markup.to_json(),
+        )
+
+    async def update_captcha(self):
+        task = self.task
+        captcha = task["captcha"]
+        ref = task["refs"].get("captcha")
+        if ref and captcha.get("shown_round", 1) == captcha["round"]:
+            return
+        params = self.captcha_prompt()
+        if ref:
+            params.update(chat_id=ref["chat_id"], message_id=ref["message_id"])
+            name = f"captcha_round_{captcha['round']}"
+            method = "edit_message_text"
+            if captcha["mode"] == "image":
+                method = "edit_message_media"
+        else:
+            params["chat_id"] = task["user_chat_id"]
+            name = "captcha"
+            method = "send_photo" if captcha["mode"] == "image" else "send_message"
+        if captcha["mode"] == "image":
+            params.update(code=captcha["prompt"], caption=params.pop("text"))
+        result = await self.ops.call(
+            task,
+            name,
+            method,
+            params,
+            policy="idempotent" if ref else "captcha_send",
+            optional=bool(ref),
+        )
+        if result is None:
+            self.reject_captcha("captcha_unreachable")
+        else:
+            if not ref:
+                task["refs"]["captcha"] = result
+            captcha["shown_round"] = captcha["round"]
+        await self.save()
+
+    def reject_captcha(self, reason):
+        self.task.update(
+            phase="resolving", decision=dict(action="reject", reason=reason)
+        )
+
+    async def edit_captcha_result(self, name, text, reply_markup=None):
+        ref = self.task["refs"].get("captcha")
+        if not ref:
+            return
+        method, field = (
+            ("edit_message_caption", "caption")
+            if self.task["captcha"]["mode"] == "image"
+            else ("edit_message_text", "text")
+        )
+        await self.ops.call(
+            self.task,
+            name,
+            method,
+            dict(
+                chat_id=ref["chat_id"],
+                message_id=ref["message_id"],
+                reply_markup=reply_markup or types.InlineKeyboardMarkup().to_json(),
+                **{field: text},
+            ),
+            policy="captcha_edit",
+            optional=True,
+        )
+
+    async def handle_captcha(self, call, round_id, choice):
+        task = self.task
+        captcha = task.get("captcha")
+        if (
+            not call.from_user
+            or call.from_user.id != task["user_id"]
+            or not call.message
+            or call.message.chat.type != "private"
+            or call.message.chat.id != task.get("user_chat_id")
+        ):
+            return await self.manager.answer(
+                call, self.text("insufficient_permissions")
+            )
+        if (
+            task["phase"] != "verifying"
+            or self.manager.received_at >= captcha["deadline"]
+            or round_id != str(captcha["round"])
+        ):
+            return await self.manager.answer(call, self.text("recover_expired"))
+        ref = task["refs"].get("captcha")
+        if ref is None:
+            op = await self.store.operation(task["uuid"], "captcha")
+            if not op or op["state"] not in {"unknown", "in_flight"}:
+                return await self.manager.answer(call, self.text("recover_expired"))
+            # A valid callback is evidence of delivery if the process died after
+            # Telegram accepted the send but before recording its response.
+            task["refs"]["captcha"] = dict(
+                chat_id=call.message.chat.id, message_id=call.message.message_id
+            )
+        elif ref["message_id"] != call.message.message_id:
+            return await self.manager.answer(call, self.text("recover_expired"))
+
+        if choice == "refresh":
+            if not captcha["refresh_left"]:
+                return await self.manager.answer(call, self.text("recover_expired"))
+            captcha["refresh_left"] -= 1
+            task["captcha"] = new_round(captcha)
+            notice = "captcha_refreshed"
+        elif choice == str(captcha["answer_index"]):
+            task["phase"] = "preparing"
+            captcha["passed"] = True
+            notice = "captcha_passed"
+        elif choice in {str(index) for index in range(len(captcha["options"]))}:
+            captcha["attempts_left"] -= 1
+            if captcha["attempts_left"]:
+                task["captcha"] = new_round(captcha)
+                notice = "captcha_wrong"
+            else:
+                self.reject_captcha("captcha_failed")
+                notice = "captcha_failed"
+        else:
+            return await self.manager.answer(call, self.text("recover_expired"))
+        await self.save()
+        await self.manager.answer(call, self.text(notice))
+
     async def prepare(self):
         task = self.task
         if task.get("legacy"):
@@ -198,6 +349,15 @@ class JoinRequestVote:
             await self.save()
         task["phase"] = "voting"
         await self.save()
+        if task.get("captcha", {}).get("passed"):
+            await self.notify_captcha_passed()
+
+    async def notify_captcha_passed(self):
+        await self.edit_captcha_result(
+            "captcha_passed",
+            self.text("captcha_passed"),
+            keyboard([(self.text("jr_check_status"), f"jrs {self.task['uuid']}")]),
+        )
 
     async def voting_setup(self):
         task = self.task
@@ -214,6 +374,9 @@ class JoinRequestVote:
                 ),
                 optional=True,
             )
+        if task.get("captcha", {}).get("passed"):
+            await self.notify_captcha_passed()
+            return
         # A failed private message or pin must not restart the deadline.
         await self.send(
             "applicant",
@@ -413,22 +576,36 @@ class JoinRequestVote:
             )
         return "\n".join(lines)
 
+    def log_outcome(self):
+        decision = self.task["decision"]
+        if decision.get("evidence") == "user_deactivated":
+            return "Closed: applicant account deactivated"
+        approved = decision["action"] == "approve"
+        if decision.get("reason") == "external":
+            return (
+                "Approved externally"
+                if approved
+                else "Closed externally; outcome unknown"
+            )
+        return "Approved" if approved else "Denied"
+
     async def cleanup(self):
         task = self.task
         status, group_key, private_key = self.result_keys()
         d = task["decision"]
-        await self.edit(
-            "result_intro",
-            "intro",
-            self.text(
-                status,
-                user=self.applicant(),
-                user_id=task["user_id"],
-                admin=html.escape(d.get("admin_name", "")),
-            ),
-            parse_mode="HTML",
-            reply_markup=types.InlineKeyboardMarkup().to_json(),
-        )
+        for ref_name in ("intro", "captcha_recovery"):
+            await self.edit(
+                f"result_{ref_name}",
+                ref_name,
+                self.text(
+                    status,
+                    user=self.applicant(),
+                    user_id=task["user_id"],
+                    admin=html.escape(d.get("admin_name", "")),
+                ),
+                parse_mode="HTML",
+                reply_markup=types.InlineKeyboardMarkup().to_json(),
+            )
         ref = task["refs"].get("vote")
         if ref:
             if task["mode"] == "poll":
@@ -462,7 +639,31 @@ class JoinRequestVote:
                     dict(chat_id=ref["chat_id"], message_id=ref["message_id"]),
                     optional=True,
                 )
-        await self.send("result", task["group_id"], self.text(group_key))
+        if not task.get("captcha") or task["refs"].get("intro") or ref:
+            await self.send("result", task["group_id"], self.text(group_key))
+        captcha_reason = d.get("reason")
+        captcha_outcome = {
+            "captcha_failed": "Captcha failed",
+            "captcha_expired": "Captcha expired",
+            "captcha_unreachable": "Captcha private message unavailable",
+        }.get(captcha_reason)
+        if task.get("captcha"):
+            key = captcha_reason if captcha_outcome else private_key
+            await self.edit_captcha_result("captcha_result", self.text(key))
+            if task.get("log") and not task["refs"].get("log"):
+                log = task["log"]
+                params = (
+                    {"message_thread_id": log["thread_id"]}
+                    if log.get("thread_id")
+                    else {}
+                )
+                await self.send(
+                    "captcha_log",
+                    log["chat_id"],
+                    self.log_text(captcha_outcome or self.log_outcome()),
+                    parse_mode="HTML",
+                    **params,
+                )
         applicant = task["refs"].get("applicant")
         if applicant and d.get("evidence") != "user_deactivated":
             await self.send(
@@ -471,17 +672,7 @@ class JoinRequestVote:
         await self.edit(
             "log_result",
             "log",
-            self.log_text(
-                "Closed: applicant account deactivated"
-                if d.get("evidence") == "user_deactivated"
-                else (
-                    "Approved externally"
-                    if d["action"] == "approve"
-                    else "Closed externally; outcome unknown"
-                )
-                if d.get("reason") == "external"
-                else ("Approved" if d["action"] == "approve" else "Denied")
-            ),
+            self.log_text(self.log_outcome()),
             parse_mode="HTML",
         )
         if self.manager.clock() < task["cleanup_at"]:
@@ -501,7 +692,13 @@ class JoinRequestVote:
 
     async def tick(self):
         task = self.task
-        if task["phase"] == "preparing":
+        if task["phase"] == "verifying":
+            await self.ops.recover_deactivated(task)
+            if self.manager.clock() >= task["captcha"]["deadline"]:
+                await self.store.expire_captcha(task["uuid"], self.manager.clock())
+            else:
+                await self.update_captcha()
+        elif task["phase"] == "preparing":
             await self.prepare()
         elif task["phase"] == "voting":
             if self.manager.clock() >= task["deadline"]:
@@ -602,6 +799,8 @@ class JoinRequestVote:
                     else "jr_status_reject_label"
                 )
             )
+        elif phase == "verifying":
+            label = "captcha_pending"
         elif phase == "needs_attention":
             label = "jr_status_attention_label"
         elif phase == "resolving":

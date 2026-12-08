@@ -27,7 +27,8 @@ RUN pip install --upgrade pip \
     "frozenlist>=1.3.4" \
     "pysocks>=1.7.1" \
     "asyncpg>=0.31.0" \
-    "aiosqlite>=0.20.0,<1.0.0"
+    "aiosqlite>=0.20.0,<1.0.0" \
+    "Pillow>=10.1"
 
 COPY app ./app
 COPY utils ./utils

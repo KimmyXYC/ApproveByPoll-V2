@@ -71,6 +71,8 @@ class FakeBot:
                 instance = await self.manager.instance(uuid)
                 if kind == "jrv":
                     await instance.handle_vote(call, args[0], self.manager.received_at)
+                elif kind == "jrc":
+                    await instance.handle_captcha(call, *args)
                 elif kind == "jr":
                     await instance.handle_action(call, args[0])
 
@@ -83,7 +85,7 @@ class FakeBot:
             failures = self.failures.get(method, [])
             if failures:
                 raise failures.pop(0)
-            if method in {"send_message", "send_poll", "reply_to"}:
+            if method in {"send_message", "send_photo", "send_poll", "reply_to"}:
                 self.next_message += 1
                 result = SimpleNamespace(
                     message_id=self.next_message,

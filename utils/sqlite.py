@@ -7,7 +7,12 @@ from uuid import UUID
 import aiosqlite
 from loguru import logger
 
-from utils.database_defaults import DEFAULT_GROUP_SETTINGS, MIN_VOTE_TIME, MAX_VOTE_TIME
+from utils.database_defaults import (
+    CAPTCHA_COLUMNS,
+    DEFAULT_GROUP_SETTINGS,
+    MIN_VOTE_TIME,
+    MAX_VOTE_TIME,
+)
 from utils.recovery_store import RecoveryStore, ReentrantLock, serialized
 
 
@@ -77,9 +82,9 @@ class AsyncSQLiteDB:
             );
         """):
             pass
-        await self._upgrade_vote_time_limit()
+        await self._upgrade_settings()
 
-    async def _upgrade_vote_time_limit(self):
+    async def _upgrade_settings(self):
         # SQLite cannot alter a CHECK constraint. Rebuild only the legacy table,
         # preserving its data and user-defined indexes/triggers in one transaction.
         async with self.conn.execute("BEGIN IMMEDIATE"):
@@ -111,6 +116,14 @@ class AsyncSQLiteDB:
                 for statement in statements:
                     async with self.conn.execute(statement):
                         pass
+            async with self.conn.execute("PRAGMA table_info(setting)") as cursor:
+                columns = {row["name"] for row in await cursor.fetchall()}
+            for field, definition in CAPTCHA_COLUMNS.items():
+                if field not in columns:
+                    async with self.conn.execute(
+                        f"ALTER TABLE setting ADD COLUMN {field} {definition}"
+                    ):
+                        pass
             await self.conn.commit()
         except BaseException:
             await self.conn.rollback()
@@ -123,16 +136,10 @@ class AsyncSQLiteDB:
         ) as cursor:
             row = await cursor.fetchone()
         if row is None:
-            defaults = self.DEFAULT_GROUP_SETTINGS
             async with self.conn.execute(
-                """
-                INSERT INTO setting (
-                    group_id, vote_to_join, vote_time, pin_msg,
-                    clean_pinned_message, anonymous_vote, advanced_vote, language, mini_voters
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (group_id) DO NOTHING
-                """,
-                (group_id, *defaults.values()),
+                "INSERT INTO setting (group_id) VALUES (?) "
+                "ON CONFLICT (group_id) DO NOTHING",
+                (group_id,),
             ):
                 pass
             async with self.conn.execute(

@@ -69,13 +69,16 @@ class BotRunner:
                 await handle_settings_callback(bot, call)
                 return
             parts = call.data.split()
-            if len(parts) not in {2, 3} or parts[0] not in {"jr", "jrv", "jrs"}:
+            lengths = {"jr": 3, "jrv": 3, "jrs": 2, "jrc": 4}
+            if not parts or lengths.get(parts[0]) != len(parts):
                 return await manager.answer(call, "Unsupported callback")
             instance = await manager.instance(parts[1])
             if instance:
-                if parts[0] == "jr" and len(parts) == 3:
+                if parts[0] == "jrc":
+                    await instance.handle_captcha(call, parts[2], parts[3])
+                elif parts[0] == "jr":
                     await instance.handle_action(call, parts[2])
-                elif parts[0] == "jrv" and len(parts) == 3:
+                elif parts[0] == "jrv":
                     # Button votes must originate from the task's group.
                     if (
                         not call.message
@@ -85,10 +88,8 @@ class BotRunner:
                             call, instance.text("insufficient_permissions")
                         )
                     await instance.handle_vote(call, parts[2], manager.received_at)
-                elif parts[0] == "jrs" and len(parts) == 2:
-                    await instance.handle_status_query(call)
                 else:
-                    await manager.answer(call, "Unsupported callback")
+                    await instance.handle_status_query(call)
                 return
             if parts[0] == "jrs":
                 # Completed records created before the recovery upgrade.

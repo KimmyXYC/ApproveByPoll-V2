@@ -6,7 +6,12 @@
 import asyncpg
 from loguru import logger
 from app_conf import settings
-from utils.database_defaults import DEFAULT_GROUP_SETTINGS, MIN_VOTE_TIME, MAX_VOTE_TIME
+from utils.database_defaults import (
+    CAPTCHA_COLUMNS,
+    DEFAULT_GROUP_SETTINGS,
+    MIN_VOTE_TIME,
+    MAX_VOTE_TIME,
+)
 from utils.recovery_store import RecoveryStore
 
 
@@ -90,6 +95,10 @@ class AsyncPostgresDB:
                 """)
 
                 async with connection.transaction():
+                    for field, definition in CAPTCHA_COLUMNS.items():
+                        await connection.execute(
+                            f"ALTER TABLE setting ADD COLUMN IF NOT EXISTS {field} {definition}"
+                        )
                     constraint = await connection.fetchval(
                         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'setting'::regclass AND conname = 'setting_vote_time_check'"
                     )
@@ -128,8 +137,7 @@ class AsyncPostgresDB:
             async with self.conn.acquire() as connection:
                 row = await connection.fetchrow(
                     """
-                    SELECT group_id, vote_to_join, vote_time,
-                           pin_msg, clean_pinned_message, anonymous_vote, advanced_vote, language, mini_voters
+                    SELECT *
                     FROM setting
                     WHERE group_id = $1
                     """,
@@ -139,30 +147,15 @@ class AsyncPostgresDB:
                 if row:
                     return dict(row)
 
-                defaults = self.DEFAULT_GROUP_SETTINGS
                 await connection.execute(
-                    """
-                    INSERT INTO setting (
-                        group_id, vote_to_join, vote_time, pin_msg,
-                        clean_pinned_message, anonymous_vote, advanced_vote, language, mini_voters
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                    ON CONFLICT (group_id) DO NOTHING
-                    """,
+                    "INSERT INTO setting (group_id) VALUES ($1) "
+                    "ON CONFLICT (group_id) DO NOTHING",
                     group_id,
-                    defaults["vote_to_join"],
-                    defaults["vote_time"],
-                    defaults["pin_msg"],
-                    defaults["clean_pinned_message"],
-                    defaults["anonymous_vote"],
-                    defaults["advanced_vote"],
-                    defaults["language"],
-                    defaults["mini_voters"],
                 )
 
                 inserted_or_existing = await connection.fetchrow(
                     """
-                    SELECT group_id, vote_to_join, vote_time,
-                           pin_msg, clean_pinned_message, anonymous_vote, advanced_vote, language, mini_voters
+                    SELECT *
                     FROM setting
                     WHERE group_id = $1
                     """,

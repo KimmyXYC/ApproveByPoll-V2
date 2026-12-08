@@ -1,6 +1,9 @@
 """Persist Telegram operation intent before making externally visible changes."""
 
+from aiohttp import ClientConnectorError
 from loguru import logger
+
+from app.captcha import upload_photo
 
 
 class Deferred(Exception):
@@ -37,6 +40,8 @@ def user_deactivated(code, description):
 
 def targets_applicant(task, op):
     params = op.get("params", {})
+    if op.get("policy") == "captcha_send":
+        return params.get("chat_id") == task["user_chat_id"]
     return (
         op.get("method")
         in {
@@ -123,7 +128,7 @@ class OperationRunner:
     async def recover_deactivated(self, task):
         if task.get("applied"):
             return
-        names = ["member_before_settle"]
+        names = ["member_before_settle", "captcha"]
         if task.get("decision"):
             names.append("apply_" + str(task["decision"].get("generation", 0)))
         for name in names:
@@ -180,7 +185,11 @@ class OperationRunner:
         )
         await self.store.save_operation(task["uuid"], name, op)
         if op["attempts"] >= 10:
-            await self.attention(task, f"retries_exhausted_{name}: {op['error']}")
+            if op["policy"] == "captcha_edit":
+                op.update(state="skipped", next_at=0)
+                await self.store.save_operation(task["uuid"], name, op)
+            elif op["policy"] != "captcha_send":
+                await self.attention(task, f"retries_exhausted_{name}: {op['error']}")
         raise Deferred
 
     async def call(
@@ -211,6 +220,10 @@ class OperationRunner:
         if op["next_at"] > self.clock():
             raise Deferred
         if op["state"] in {"in_flight", "unknown"}:
+            if policy == "captcha_send":
+                # Telegram has no idempotency key for sends. A callback can
+                # recover this card's reference. Otherwise wait for expiry.
+                raise Deferred
             if policy == "core_send":
                 await self.attention(task, f"uncertain_{name}")
             if policy == "aux_send":
@@ -222,7 +235,14 @@ class OperationRunner:
         op["state"] = "in_flight"
         await self.store.save_operation(task["uuid"], name, op)
         try:
-            result = await getattr(self.bot, op["method"])(**op["params"])
+            api = getattr(self.bot, op["method"])
+            if name.startswith("captcha") and method in {
+                "send_photo",
+                "edit_message_media",
+            }:
+                result = await upload_photo(api, **op["params"])
+            else:
+                result = await api(**op["params"])
         except Exception as error:
             code = getattr(error, "error_code", None)
             description = str(getattr(error, "description", "")).lower()
@@ -262,6 +282,23 @@ class OperationRunner:
                 op.update(state="rejected", error=error_summary(error))
                 await self.store.save_operation(task["uuid"], name, op)
                 raise Rejected from error
+            elif policy == "captcha_send" and (
+                code == 403
+                or (
+                    code == 400
+                    and any(
+                        reason in description
+                        for reason in (
+                            "chat not found",
+                            "user not found",
+                            "peer_id_invalid",
+                        )
+                    )
+                )
+            ):
+                op.update(state="skipped", error=error_summary(error))
+                await self.store.save_operation(task["uuid"], name, op)
+                return None
             elif code in {400, 401, 403}:
                 if policy == "approval" and (
                     code in {401, 403}
@@ -287,6 +324,16 @@ class OperationRunner:
                     await self.store.save_operation(task["uuid"], name, op)
                     return None
                 await self.attention(task, f"{name}: {op['error']}")
+            elif policy == "captcha_send":
+                await self.retry(
+                    task,
+                    name,
+                    op,
+                    error,
+                    unknown=not isinstance(
+                        error, (ClientConnectorError, ConnectionRefusedError)
+                    ),
+                )
             elif policy in {"core_send", "aux_send", "approval"}:
                 op.update(state="unknown", error=error_summary(error))
                 await self.store.save_operation(task["uuid"], name, op)
