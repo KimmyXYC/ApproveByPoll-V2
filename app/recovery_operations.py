@@ -10,6 +10,20 @@ class Deferred(Exception):
     """Work is scheduled for retry or requires an administrator."""
 
 
+class RateLimited(Deferred):
+    def __init__(self, name, delay):
+        self.name = name
+        self.delay = delay
+
+
+def retry_after(error, fallback):
+    params = (getattr(error, "result_json", None) or {}).get("parameters") or {}
+    delay = params.get("retry_after")
+    if isinstance(delay, (int, float)) and delay > 0:
+        return delay
+    return fallback
+
+
 class Rejected(Exception):
     """Telegram explicitly rejected a native poll; advanced fallback is safe."""
 
@@ -176,8 +190,10 @@ class OperationRunner:
 
     async def retry(self, task, name, op, error, unknown=False):
         op["attempts"] += 1
-        params = getattr(error, "result_json", {}).get("parameters", {})
-        delay = max(min(60, 2 ** min(op["attempts"], 6)), params.get("retry_after", 0))
+        delay = min(60, 2 ** min(op["attempts"], 6))
+        op["rate_limited"] = getattr(error, "error_code", None) == 429
+        if op["rate_limited"]:
+            delay = retry_after(error, delay)
         op.update(
             state="unknown" if unknown else "pending",
             next_at=self.clock() + delay,
@@ -190,6 +206,8 @@ class OperationRunner:
                 await self.store.save_operation(task["uuid"], name, op)
             elif op["policy"] != "captcha_send":
                 await self.attention(task, f"retries_exhausted_{name}: {op['error']}")
+        if op["rate_limited"]:
+            raise RateLimited(name, delay)
         raise Deferred
 
     async def call(
@@ -217,7 +235,14 @@ class OperationRunner:
             raise Rejected
         if op["state"] == "unavailable":
             raise PollUnavailable
-        if op["next_at"] > self.clock():
+        remaining = op["next_at"] - self.clock()
+        if remaining > 0:
+            # Older snapshots only recorded the HTTP code in error_summary.
+            limited = op.get("rate_limited")
+            if limited is None:
+                limited = (op.get("error") or "").partition(": ")[2].startswith("429 ")
+            if limited:
+                raise RateLimited(name, remaining)
             raise Deferred
         if op["state"] in {"in_flight", "unknown"}:
             if policy == "captcha_send":

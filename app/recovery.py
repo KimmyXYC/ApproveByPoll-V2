@@ -13,10 +13,15 @@ from app.join_request_vote import JoinRequestVote, member_present
 from app.recovery_operations import (
     Deferred,
     OperationRunner,
+    RateLimited,
     error_summary,
     poll_snapshot,
+    retry_after,
 )
 from utils.i18n import t
+
+
+MAX_RECOVERY_RETRIES = 3
 
 
 class PropagateHandlerErrors:
@@ -255,12 +260,55 @@ class RecoveryManager:
                 await self.store.complete_update(row["update_id"], self.clock())
         return bool(rows)
 
-    async def tick(self):
-        for task in await self.store.tasks():
+    async def restore_request(self, task):
+        # Follow immediate phase transitions (e.g. voting -> resolving ->
+        # cleanup) with one retry budget across all operations for this UUID.
+        retries = 0
+        while task and task["phase"] != "done" and not self.stopping:
             if self.ingesting:
-                break
+                self.wakeup.clear()
+                await self.wakeup.wait()
+                continue
+            phase = task["phase"]
             try:
                 await JoinRequestVote(self, task).tick()
+            except RateLimited as error:
+                if retries >= MAX_RECOVERY_RETRIES:
+                    reason = f"retries_exhausted_{error.name}: 429 Too Many Requests"
+                    await self.store.attention(task["uuid"], reason, self.clock())
+                    logger.warning(
+                        "Recovery requires administrator uuid={} reason={}",
+                        task["uuid"],
+                        reason,
+                    )
+                    # Respect the last cooldown before moving to the next UUID.
+                    await asyncio.sleep(error.delay)
+                    return
+                retries += 1
+                logger.warning(
+                    "Recovery 429 uuid={} operation={} retry={}/{} delay={}s",
+                    task["uuid"],
+                    error.name,
+                    retries,
+                    MAX_RECOVERY_RETRIES,
+                    error.delay,
+                )
+                await asyncio.sleep(error.delay)
+                task = await self.store.get(task["uuid"])
+            else:
+                task = await self.store.get(task["uuid"])
+                if not task or task["phase"] == phase:
+                    return
+
+    async def tick(self, startup=False):
+        for task in await self.store.tasks():
+            if self.stopping or (self.ingesting and not startup):
+                break
+            try:
+                if startup:
+                    await self.restore_request(task)
+                else:
+                    await JoinRequestVote(self, task).tick()
             except Deferred:
                 continue
             except (KeyError, TypeError, ValueError) as error:
@@ -310,19 +358,19 @@ class RecoveryManager:
                     raise
                 attempts += 1
                 logger.warning("Update reception retry: {}", error_summary(error))
-                retry_after = (
-                    getattr(error, "result_json", {})
-                    .get("parameters", {})
-                    .get("retry_after", 0)
-                )
-                await asyncio.sleep(max(min(60, 2 ** min(attempts, 6)), retry_after))
+                delay = min(60, 2 ** min(attempts, 6))
+                if getattr(error, "error_code", None) == 429:
+                    delay = retry_after(error, delay)
+                await asyncio.sleep(delay)
 
     async def worker(self):
+        startup = True
         while not self.stopping:
             self.wakeup.clear()
             async with self.lock:
                 await self.process_inbox()
-                await self.tick()
+                await self.tick(startup=startup)
+                startup = False
             try:
                 await asyncio.wait_for(self.wakeup.wait(), timeout=1)
             except asyncio.TimeoutError:
@@ -345,7 +393,17 @@ class RecoveryManager:
             while await self.process_inbox():
                 if not await self.store.pending(self.clock()):
                     break
-            while await self.fetch(timeout=0):
+            while True:
+                try:
+                    if not await self.fetch(timeout=0):
+                        break
+                except Exception as error:
+                    if getattr(error, "error_code", None) != 429:
+                        raise
+                    delay = retry_after(error, 2)
+                    logger.warning("Startup getUpdates 429, retry in {}s", delay)
+                    await asyncio.sleep(delay)
+                    continue
                 await self.process_inbox()
         receiver = asyncio.create_task(self.receiver(), name="telegram-receiver")
         worker = asyncio.create_task(self.worker(), name="recovery-worker")
