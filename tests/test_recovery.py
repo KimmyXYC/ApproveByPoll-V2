@@ -770,6 +770,99 @@ class RecoveryContract:
         self.assertEqual(task["mode"], "poll")
         self.assertEqual(self.bot.count("send_message"), 1)
 
+    async def test_startup_serial_retries_share_budget_across_operations(self):
+        for index in (1, 2):
+            join = request()
+            join.chat.id -= index
+            await self.db.update_group_setting(join.chat.id, "advanced_vote", False)
+            self.manager.update_id = index
+            self.manager.received_at = self.clock()
+            await self.manager.create(join)
+            self.clock.now += 1
+        await self.reboot()
+        first, second = await self.store.tasks()
+        self.bot.failures["send_message"] = [APIError(429, "limited", 5)]
+        self.bot.failures["send_poll"] = [
+            APIError(429, "limited", delay) for delay in (1, 7, 2, 3)
+        ]
+        waits = []
+
+        async def advance(delay):
+            waits.append((delay, self.bot.calls[-1][1]["chat_id"]))
+            self.clock.now += delay
+
+        with patch("app.recovery.asyncio.sleep", side_effect=advance):
+            await self.manager.tick(startup=True)
+        a, b = first["group_id"], second["group_id"]
+        self.assertEqual(waits, [(5, a), (1, a), (7, a), (2, a), (3, b)])
+        self.assertEqual(
+            [
+                args["chat_id"]
+                for method, args in self.bot.calls
+                if method == "send_poll"
+            ],
+            [a, a, a, b, b],
+        )
+        self.assertEqual(
+            sum(
+                method == "send_message" and args["chat_id"] == a
+                for method, args in self.bot.calls
+            ),
+            2,
+        )
+        self.assertEqual(
+            (await self.store.get(first["uuid"]))["phase"], "needs_attention"
+        )
+        self.assertEqual((await self.store.get(second["uuid"]))["phase"], "voting")
+
+    async def test_startup_respects_saved_cooldown_and_retries_approval(self):
+        task = await self.new_task()
+        await self.store.decide(
+            task["uuid"], dict(action="approve", admin_id=9), self.clock(), manual=True
+        )
+        self.bot.failures["approve_chat_join_request"] = [APIError(429, "limited", 120)]
+        await self.manager.tick()
+        # Simulate an operation saved by a pre-upgrade bot.
+        op = await self.store.operation(task["uuid"], "apply_0")
+        op.pop("rate_limited")
+        await self.store.save_operation(task["uuid"], "apply_0", op)
+        self.clock.now += 20
+        await self.reboot()
+
+        async def advance(delay):
+            self.clock.now += delay
+
+        with patch("app.recovery.asyncio.sleep", side_effect=advance) as sleep:
+            await self.manager.tick(startup=True)
+        sleep.assert_awaited_once_with(100)
+        self.assertEqual(self.bot.count("approve_chat_join_request"), 2)
+        self.assertEqual((await self.store.get(task["uuid"]))["phase"], "done")
+
+    async def test_startup_fetch_waits_for_telegram(self):
+        responses = [APIError(429, "limited", 5), [], APIError(401, "unauthorized")]
+        with patch(
+            "app.recovery.asyncio_helper.get_updates", side_effect=responses
+        ) as fetch:
+            with patch("app.recovery.asyncio.sleep") as sleep:
+                with self.assertRaisesRegex(APIError, "unauthorized"):
+                    await self.manager.run()
+        sleep.assert_awaited_once_with(5)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in fetch.await_args_list], [0, 0, 20]
+        )
+
+    async def test_receiver_uses_each_telegram_delay(self):
+        responses = [
+            APIError(429, "limited", 5),
+            APIError(429, "limited", 1),
+            APIError(409, "conflict"),
+        ]
+        with patch("app.recovery.asyncio_helper.get_updates", side_effect=responses):
+            with patch("app.recovery.asyncio.sleep") as sleep:
+                with self.assertRaisesRegex(APIError, "conflict"):
+                    await self.manager.receiver()
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 1])
+
     async def test_retry_after_and_exhaustion_persist(self):
         task = await self.new_task()
         await self.store.decide(
