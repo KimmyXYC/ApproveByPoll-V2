@@ -357,7 +357,8 @@ class RecoveryStore:
             if not record or not record["waiting"]:
                 return False
             if not manual:
-                if now < task["deadline"]:
+                closed = task["mode"] == "poll" and task.get("poll", {}).get("closed")
+                if now < task["deadline"] and not closed:
                     return False
                 if await self.pending_before(c, task["deadline"]):
                     return False
