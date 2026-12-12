@@ -887,6 +887,113 @@ class RecoveryContract:
             (await self.store.get(task["uuid"]))["phase"], "needs_attention"
         )
 
+    async def test_startup_resumes_old_member_lookup_error_with_closed_poll(self):
+        task = await self.new_task(advanced=False)
+        uid = task["uuid"]
+        await self.store.poll(
+            task["poll_id"], dict(closed=True, yes=4, no=1), 9, self.clock()
+        )
+        await self.store.attention(
+            uid,
+            "member_before_settle: ApiTelegramException: 400 Bad Request: member not found",
+            self.clock(),
+        )
+        await self.reboot()
+        self.bot.failures["get_chat_member"] = [
+            APIError(400, "Bad Request: member not found")
+        ]
+        with patch("app.recovery.logger.info") as info:
+            await self.manager.tick(startup=True)
+        logs = [args[0].format(*args[1:]) for args, _ in info.call_args_list]
+        self.assertTrue(any(f"Recovery start uuid={uid}" in line for line in logs))
+        self.assertTrue(
+            any(
+                f"Recovery result uuid={uid} phase=needs_attention->cleanup" in line
+                and "applied=True" in line
+                for line in logs
+            )
+        )
+        self.assertEqual(self.bot.count("stop_poll"), 0)
+        self.assertEqual(self.bot.count("send_poll"), 1)
+        self.clock.now += 61
+        await self.manager.tick()
+        self.assertEqual((await self.store.get(uid))["phase"], "done")
+        self.assertEqual(self.bot.count("approve_chat_join_request"), 1)
+
+    async def test_startup_closed_poll_does_not_override_permission_error(self):
+        task = await self.new_task(advanced=False)
+        await self.store.poll(
+            task["poll_id"], dict(closed=True, yes=4, no=1), 9, self.clock()
+        )
+        self.bot.failures["get_chat_member"] = [
+            APIError(403, "Forbidden: private details")
+        ]
+        await self.manager.tick(startup=True)
+        await self.reboot()
+        await self.manager.tick(startup=True)
+        instance = await self.manager.instance(task["uuid"])
+        self.assertEqual(instance.task["phase"], "needs_attention")
+        self.assertIn("member_before_settle / 403", instance.recovery_reason())
+        self.assertNotIn("private details", instance.recovery_reason())
+        self.assertEqual(self.bot.count("approve_chat_join_request"), 0)
+
+    async def test_missing_member_does_not_prove_approval_or_rejection(self):
+        task = await self.new_task()
+        self.clock.now = task["deadline"]
+        self.bot.failures["get_chat_member"] = [
+            APIError(400, "Bad Request: member not found")
+        ] * 2
+        self.bot.failures["decline_chat_join_request"] = [
+            APIError(400, "HIDE_REQUESTER_MISSING")
+        ]
+        await self.manager.tick(startup=True)
+        state = await self.store.get(task["uuid"])
+        self.assertEqual(state["decision"]["action"], "closed")
+        record = await self.db.get_join_request_status_by_uuid(task["uuid"])
+        self.assertIsNone(record["result"])
+        self.assertFalse(record["waiting"])
+
+    async def test_cleanup_replaces_stale_attention_card_without_reapproval(self):
+        task = await self.new_task()
+        uid = task["uuid"]
+        await self.store.vote(uid, 77, "Voter", "yes", self.clock())
+        self.clock.now = task["deadline"]
+        await self.manager.tick(startup=True)
+        self.assertEqual((await self.store.get(uid))["phase"], "cleanup")
+        await self.store.attention(
+            uid, "retries_exhausted_unpin: 429 Too Many Requests", self.clock()
+        )
+        await self.manager.tick()
+        await self.reboot()
+        self.clock.now += 61
+        await self.manager.tick(startup=True)
+        intro = task["refs"]["intro"]["message_id"]
+        edits = [
+            args["text"]
+            for method, args in self.bot.calls
+            if method == "edit_message_text" and args["message_id"] == intro
+        ]
+        self.assertNotEqual(edits[0], edits[1])
+        self.assertEqual(edits, [edits[0], edits[1], edits[0]])
+        self.assertEqual(self.bot.count("approve_chat_join_request"), 1)
+        self.assertEqual((await self.store.get(uid))["phase"], "done")
+
+    async def test_startup_resumes_rate_limited_approval_once(self):
+        task = await self.new_task()
+        await self.store.decide(
+            task["uuid"], dict(action="approve", admin_id=9), self.clock(), manual=True
+        )
+        await self.store.attention(
+            task["uuid"],
+            "retries_exhausted_apply_0: 429 Too Many Requests",
+            self.clock(),
+        )
+        await self.reboot()
+        await self.manager.tick(startup=True)
+        await self.manager.tick()
+        self.assertEqual(self.bot.count("approve_chat_join_request"), 1)
+        self.assertEqual((await self.store.get(task["uuid"]))["phase"], "done")
+
     async def test_missing_final_poll_never_becomes_zero_votes(self):
         task = await self.new_task(advanced=False)
         self.bot.failures["stop_poll"] = [
@@ -903,7 +1010,7 @@ class RecoveryContract:
         await self.store.poll(
             task["poll_id"], dict(closed=True, yes=3, no=0), 9, self.clock()
         )
-        await self.manager.retry(await self.store.get(task["uuid"]))
+        # A late final update should unblock settlement without an admin click.
         await self.manager.tick()
         self.assertEqual(
             (await self.store.get(task["uuid"]))["decision"]["action"], "approve"

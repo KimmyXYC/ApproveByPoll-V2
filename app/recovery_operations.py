@@ -1,5 +1,7 @@
 """Persist Telegram operation intent before making externally visible changes."""
 
+import re
+
 from aiohttp import ClientConnectorError
 from loguru import logger
 
@@ -37,6 +39,22 @@ def error_summary(error):
     code = getattr(error, "error_code", None)
     description = getattr(error, "description", "")
     return f"{type(error).__name__}: {code or 'transport'} {description}"[:500]
+
+
+def parse_operation_error(reason):
+    """Read both old SDK summaries and the startup retry limit format."""
+    match = re.fullmatch(
+        r"([a-zA-Z0-9_-]+): (?:\w+: )?(\d{3}|transport)\b *(.*)", reason or ""
+    )
+    return match.groups() if match else ("", "", "")
+
+
+def member_not_found(code, description):
+    return (
+        code == 400
+        and str(description).strip().lower().removeprefix("bad request: ")
+        == "member not found"
+    )
 
 
 def user_deactivated(code, description):
@@ -159,6 +177,14 @@ class OperationRunner:
                 getattr(error, "error_code", None), getattr(error, "description", "")
             ):
                 await self.close_deactivated(task, name, op, error)
+            # Only HIDE_REQUESTER_MISSING proves the request is gone.
+            if op.get("request_missing") and member_not_found(
+                getattr(error, "error_code", None), getattr(error, "description", "")
+            ):
+                await self.store.finish_external(
+                    task["uuid"], "closed", "request_missing", self.clock()
+                )
+                raise Deferred from error
             await self.retry(task, name, op, error, unknown=True)
         action = op["method"]
         if action in {"approve_chat_join_request", "decline_chat_join_request"} and (
@@ -275,7 +301,15 @@ class OperationRunner:
                 await self.close_deactivated(task, name, op, error)
             if code == 429:
                 await self.retry(task, name, op, error)
-            if code == 400 and (
+            if name == "member_before_settle" and member_not_found(code, description):
+                # This optional lookup cannot establish membership. Still require
+                # the actual votes and a confirmed approval/decline response.
+                logger.info(
+                    "Member lookup unavailable uuid={} reason=member_not_found",
+                    task["uuid"],
+                )
+                result = None
+            elif code == 400 and (
                 (
                     method == "delete_message"
                     and "message to delete not found" in description

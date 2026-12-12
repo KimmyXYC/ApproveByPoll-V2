@@ -15,6 +15,8 @@ from app.recovery_operations import (
     OperationRunner,
     RateLimited,
     error_summary,
+    member_not_found,
+    parse_operation_error,
     poll_snapshot,
     retry_after,
 )
@@ -135,6 +137,50 @@ class RecoveryManager:
                 self.clock(),
             )
             self.wakeup.set()
+
+    async def resume_attention(self, task, startup):
+        # Old releases parked these requests indefinitely. Never reset an
+        # uncertain send or approval, or retry a permissions failure blindly.
+        if task.get("legacy"):
+            return
+        reason = task.get("error") or ""
+        phase = task.get("resume_phase")
+        operation, code, description = parse_operation_error(reason)
+        retry_limit = (
+            startup
+            and phase in {"voting", "resolving", "cleanup"}
+            and operation.startswith("retries_exhausted_")
+            and code == "429"
+        )
+        missing_member = (
+            operation == "member_before_settle"
+            and code == "400"
+            and member_not_found(400, description)
+        )
+        missing_totals = (
+            reason == "final_poll_missing"
+            and task.get("mode") == "poll"
+            and (startup or task.get("poll", {}).get("closed"))
+        )
+        resume_vote = (
+            phase == "voting"
+            and not task.get("applied")
+            and (missing_member or missing_totals)
+        )
+        if not (retry_limit or resume_vote):
+            return
+        logger.info(
+            "Recovery resuming uuid={} phase={} reason={}", task["uuid"], phase, reason
+        )
+        # Preserve operation state, message references and Telegram cooldowns.
+        task.update(
+            phase=phase,
+            error=None,
+            poll_probe_attempts=0,
+            poll_probe_next=0,
+            attention_generation=task.get("attention_generation", 0) + 1,
+        )
+        await self.store.save(task, self.clock())
 
     async def retry(self, task):
         if task["phase"] != "needs_attention" or task.get("legacy"):
@@ -304,16 +350,47 @@ class RecoveryManager:
         for task in await self.store.tasks():
             if self.stopping or (self.ingesting and not startup):
                 break
+            initial = task["phase"]
+            if startup:
+                logger.info(
+                    "Recovery start uuid={} group={} phase={} reason={}",
+                    task["uuid"],
+                    task["group_id"],
+                    initial,
+                    task.get("error") or "-",
+                )
             try:
+                if initial == "needs_attention":
+                    await self.resume_attention(task, startup)
                 if startup:
                     await self.restore_request(task)
                 else:
                     await JoinRequestVote(self, task).tick()
             except Deferred:
-                continue
+                pass
             except (KeyError, TypeError, ValueError) as error:
                 await self.store.attention(
                     task["uuid"], "invalid_task: " + error_summary(error), self.clock()
+                )
+            if startup or initial != task["phase"]:
+                current = await self.store.get(task["uuid"])
+                if current is None:
+                    logger.warning("Recovery record missing uuid={}", task["uuid"])
+                    continue
+                poll = current.get("poll")
+                decision = current.get("decision")
+                logger.info(
+                    "Recovery result uuid={} phase={}->{} closed={} action={} applied={} reason={} deadline={} probe_at={} cleanup_at={}",
+                    task["uuid"],
+                    initial,
+                    current["phase"],
+                    poll.get("closed") if isinstance(poll, dict) else None,
+                    decision.get("action") if isinstance(decision, dict) else None,
+                    current.get("applied", False),
+                    current.get("error") or "-",
+                    current.get("deadline"),
+                    current.get("poll_probe_next"),
+                    current.get("cleanup_at"),
                 )
             # Unexpected/database errors propagate. The supervisor stops the bot
             # rather than making decisions using an uncommitted state.

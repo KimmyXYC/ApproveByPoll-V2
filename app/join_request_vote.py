@@ -6,7 +6,12 @@ import math
 from telebot import types
 
 from app.captcha import new_round
-from app.recovery_operations import PollUnavailable, Rejected, member_present
+from app.recovery_operations import (
+    PollUnavailable,
+    Rejected,
+    member_present,
+    parse_operation_error,
+)
 from utils.i18n import t
 from utils.duration import format_duration
 
@@ -94,7 +99,7 @@ class JoinRequestVote:
         return markup.to_json()
 
     def recovery_reason(self):
-        reason = self.task.get("error", "")
+        reason = self.task.get("error") or ""
         if self.task.get("legacy") or reason.startswith(
             ("legacy", "corrupt", "invalid_task")
         ):
@@ -105,7 +110,10 @@ class JoinRequestVote:
             return self.text("recover_reason_poll")
         if reason.startswith("uncertain_apply"):
             return self.text("recover_reason_approval")
-        return self.text("recover_reason_api")
+        # Expose the operation and status, never the raw Telegram description.
+        operation, code, _ = parse_operation_error(reason)
+        detail = f" ({operation} / {code})" if operation else ""
+        return self.text("recover_reason_api") + detail
 
     def captcha_prompt(self):
         task = self.task
@@ -395,7 +403,10 @@ class JoinRequestVote:
 
     async def settle(self):
         task = self.task
-        if task.get("poll_probe_next", 0) > self.manager.clock():
+        if (
+            not task.get("poll", {}).get("closed")
+            and task.get("poll_probe_next", 0) > self.manager.clock()
+        ):
             return
         # Recover external approvals even if their member update was missed.
         member = await self.ops.call(
@@ -418,8 +429,6 @@ class JoinRequestVote:
         operation.update(state="pending", attempts=0, next_at=0)
         await self.store.save_operation(task["uuid"], "member_before_settle", operation)
         if task["mode"] == "poll" and not task.get("poll", {}).get("closed"):
-            if task.get("poll_probe_next", 0) > self.manager.clock():
-                return
             ref = task["refs"].get("vote")
             if not ref:
                 await self.ops.attention(task, "poll_reference_missing")
@@ -593,9 +602,13 @@ class JoinRequestVote:
         task = self.task
         status, group_key, private_key = self.result_keys()
         d = task["decision"]
+        # A later attention card may have overwritten an already committed
+        # result edit. Reapply it once for this recovery generation.
+        generation = task.get("attention_generation", 0)
+        suffix = f"_retry_{generation}" if generation else ""
         for ref_name in ("intro", "captcha_recovery"):
             await self.edit(
-                f"result_{ref_name}",
+                f"result_{ref_name}{suffix}",
                 ref_name,
                 self.text(
                     status,
@@ -611,13 +624,14 @@ class JoinRequestVote:
             if task["mode"] == "poll":
                 await self.clear_poll_markup()
                 # Admin decisions do not need poll totals; closing is cleanup only.
-                await self.ops.call(
-                    task,
-                    "close_after_decision",
-                    "stop_poll",
-                    dict(chat_id=ref["chat_id"], message_id=ref["message_id"]),
-                    optional=True,
-                )
+                if not task.get("poll", {}).get("closed"):
+                    await self.ops.call(
+                        task,
+                        "close_after_decision",
+                        "stop_poll",
+                        dict(chat_id=ref["chat_id"], message_id=ref["message_id"]),
+                        optional=True,
+                    )
             else:
                 await self.edit(
                     "close_buttons",
@@ -701,7 +715,8 @@ class JoinRequestVote:
         elif task["phase"] == "preparing":
             await self.prepare()
         elif task["phase"] == "voting":
-            if self.manager.clock() >= task["deadline"]:
+            closed = task["mode"] == "poll" and task.get("poll", {}).get("closed")
+            if closed or self.manager.clock() >= task["deadline"]:
                 await self.settle()
             else:
                 await self.voting_setup()
@@ -714,7 +729,7 @@ class JoinRequestVote:
             if task.get("mode") == "poll":
                 await self.clear_poll_markup()
             await self.edit(
-                "attention_" + str(task.get("attention_generation", 0)),
+                "attention_detail_" + str(task.get("attention_generation", 0)),
                 "intro",
                 self.text(
                     "recover_task",
